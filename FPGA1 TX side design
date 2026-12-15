@@ -1,29 +1,3 @@
-//=============================================================================
-// fpga1_aes_enc_top_pipelined_auth.v
-// Boolean Board XC7S50 @100 MHz - FPGA1 (Encryptor, CTR + working auth FSM)
-//
-// The session FSM below (S_WAIT_PW / S_CHECK_PW / S_SYNC / S_SEND_VK /
-// S_WAIT_ACK) is UNCHANGED from the proven Gen-2 pipelined_auth design -
-// it already works, including the single-always-block fix for MDRV-1.
-//
-// What changed: S_STREAM no longer runs the ECB ping-pong AES pipeline
-// (aes_top, ping/pong buffers, pipe_state, 11-cycle AES wait). It now
-// runs AES-CTR: a pre-computed keystream byte is XORed with each incoming
-// plaintext byte and forwarded in the SAME clock cycle - zero data-path
-// latency, no buffering, no pipeline sub-FSM needed.
-//
-// ─── Session flow ────────────────────────────────────────────────────────
-//   S_WAIT_PW  : collect 8 ASCII alphanumeric bytes from PC1 via USB-UART
-//   S_CHECK_PW : 1-cycle settle, validate password
-//   S_SYNC     : send 3-byte preamble 0xABCDEF over Pmod
-//   S_SEND_VK  : send hash_key[127:0] (16 bytes) over Pmod
-//   S_WAIT_ACK : wait for 0xAA / 0x55 from FPGA2
-//   S_STREAM   : AES-CTR XOR - one byte in, one byte out, same cycle
-//
-// ─── LED indicators ──────────────────────────────────────────────────────
-//   led[0]  USB-RX activity   led[1]  reject-blink / ks_computing
-//   led[2]  Pmod TX busy      led[3]  USB TX busy
-//=============================================================================
 
 module fpga1_aes_enc_top_pipelined_auth #(
     parameter CLK_FREQ  = 100_000_000,
