@@ -1,4 +1,29 @@
-
+//=============================================================================
+// fpga1_aes_enc_top_pipelined_auth.v
+// Boolean Board XC7S50 @100 MHz - FPGA1 (Encryptor, CTR + working auth FSM)
+//
+// The session FSM below (S_WAIT_PW / S_CHECK_PW / S_SYNC / S_SEND_VK /
+// S_WAIT_ACK) is UNCHANGED from the proven Gen-2 pipelined_auth design -
+// it already works, including the single-always-block fix for MDRV-1.
+//
+// What changed: S_STREAM no longer runs the ECB ping-pong AES pipeline
+// (aes_top, ping/pong buffers, pipe_state, 11-cycle AES wait). It now
+// runs AES-CTR: a pre-computed keystream byte is XORed with each incoming
+// plaintext byte and forwarded in the SAME clock cycle - zero data-path
+// latency, no buffering, no pipeline sub-FSM needed.
+//
+// ─── Session flow ────────────────────────────────────────────────────────
+//   S_WAIT_PW  : collect 8 ASCII alphanumeric bytes from PC1 via USB-UART
+//   S_CHECK_PW : 1-cycle settle, validate password
+//   S_SYNC     : send 3-byte preamble 0xABCDEF over Pmod
+//   S_SEND_VK  : send hash_key[127:0] (16 bytes) over Pmod
+//   S_WAIT_ACK : wait for 0xAA / 0x55 from FPGA2
+//   S_STREAM   : AES-CTR XOR - one byte in, one byte out, same cycle
+//
+// ─── LED indicators ──────────────────────────────────────────────────────
+//   led[0]  USB-RX activity   led[1]  reject-blink / ks_computing
+//   led[2]  Pmod TX busy      led[3]  USB TX busy
+//=============================================================================
 
 module fpga1_aes_enc_top_pipelined_auth #(
     parameter CLK_FREQ  = 100_000_000,
@@ -16,9 +41,14 @@ module fpga1_aes_enc_top_pipelined_auth #(
     output [3:0] led
 );
 
+    //=========================================================================
+    // Constants
+    //=========================================================================
     localparam [23:0] SYNC_SEQ = 24'hABCDEF;
 
-  
+    //=========================================================================
+    // UART instances
+    //=========================================================================
     wire [7:0] usb_rx_data; wire usb_rx_valid;
     uart_rx #(.CLK_FREQ(CLK_FREQ),.BAUD_RATE(BAUD_RATE)) U_USB_RX (
         .clk(clk),.rst(rst),.rx(UART_rxd),
@@ -39,6 +69,9 @@ module fpga1_aes_enc_top_pipelined_auth #(
         .clk(clk),.rst(rst),.rx(pmod_rxd),
         .data(pmod_rx_data),.valid(pmod_rx_valid));
 
+    //=========================================================================
+    // Password / key derivation (combinational) - unchanged
+    //=========================================================================
     reg  [63:0]  password_reg = 64'd0;
     wire         password_valid;
     wire [127:0] aes_key, hash_key;
@@ -47,22 +80,35 @@ module fpga1_aes_enc_top_pipelined_auth #(
         .password(password_reg),.password_valid(password_valid),
         .aes_key(aes_key),.hash_key(hash_key));
 
-    reg  [127:0] aes_plaintext = 0;
-    wire [127:0] ciphertext;
-    reg          aes_start = 0;
-    wire         aes_done;
+    //=========================================================================
+    // AES-CTR Look-Ahead Keystream Generator (replaces aes_top)
+    // ks_advance gated to S_STREAM so no keystream is consumed during
+    // password entry or the SYNC/VK/ACK handshake.
+    //=========================================================================
+    wire [7:0] ks_byte;
+    wire       ks_valid;
+    wire       ks_advance = usb_rx_valid && ks_valid && (state == S_STREAM);
 
-    aes_top AES_CORE (
-        .clk(clk),.rst(rst),.start(aes_start),
-        .plaintext(aes_plaintext),.key(aes_key),
-        .ciphertext(ciphertext),.done(aes_done));
+    // Hold the keystream generator in reset until the real session key
+    // (derived from the actual typed password) is in effect. Without this,
+    // aes_ctr_keystream's INIT state fires immediately on power-on using
+    // password_reg's reset value (all zero) - computing the first two
+    // keystream blocks under an "empty password" key/nonce, identically
+    // every session, before the real password even exists.
+    wire ks_rst = rst || (state != S_STREAM);
 
-   
-    reg [127:0] ping = 0, pong = 0;
-    reg         buf_full_0 = 0, buf_full_1 = 0;
-    reg         rx_buf_sel = 0;
+    aes_ctr_keystream U_KS (
+        .clk        (clk),
+        .rst        (ks_rst),
+        .key        (aes_key),
+        .ks_byte_out(ks_byte),
+        .ks_valid   (ks_valid),
+        .ks_advance (ks_advance)
+    );
 
-   
+    //=========================================================================
+    // Session FSM state encoding - unchanged
+    //=========================================================================
     localparam S_WAIT_PW  = 3'd0;
     localparam S_CHECK_PW = 3'd1;
     localparam S_SYNC     = 3'd2;
@@ -70,23 +116,25 @@ module fpga1_aes_enc_top_pipelined_auth #(
     localparam S_WAIT_ACK = 3'd4;
     localparam S_STREAM   = 3'd5;
 
-    // Pipeline sub-states (used only inside S_STREAM)
-    localparam P_IDLE = 2'd0;
-    localparam P_AES  = 2'd1;
-    localparam P_TX   = 2'd2;
-
     reg [2:0]  state         = S_WAIT_PW;
-    reg [1:0]  pipe_state    = P_IDLE;
     reg [4:0]  auth_cnt      = 5'd0;
-    reg [3:0]  rx_byte_cnt   = 4'd0;
     reg        reject_pulse  = 1'b0;
 
-    // Pipeline TX state
-    reg [127:0] pmod_shift    = 0, echo_shift = 0;
-    reg [3:0]   pmod_cnt      = 0, echo_cnt   = 0;
-    reg         pmod_done_flag= 0, echo_done_flag = 0;
+    // One-byte pending buffers for the two TX paths in S_STREAM. Needed
+    // because usb_rx (from PC1) and pmod_tx (to FPGA2) run at the same
+    // baud rate, so a new plaintext byte can arrive at almost the exact
+    // instant the previous Pmod TX is still finishing - without this
+    // buffer, that pmod_tx_start pulse gets silently dropped by uart_tx
+    // (start is ignored while active/busy), permanently losing a byte
+    // and desyncing every byte after it.
+    reg [7:0]  pmod_pending_data  = 8'h00;
+    reg        pmod_pending_valid = 1'b0;
+    reg [7:0]  echo_pending_data  = 8'h00;
+    reg        echo_pending_valid = 1'b0;
 
-   
+    //=========================================================================
+    // auth_byte combinational mux (SYNC preamble + hash_key bytes) - unchanged
+    //=========================================================================
     reg [7:0] auth_byte;
     integer k;
     always @(*) begin
@@ -100,30 +148,24 @@ module fpga1_aes_enc_top_pipelined_auth #(
                     auth_byte = hash_key[127 - 8*k -: 8];
     end
 
-    
+    //=========================================================================
+    // SINGLE always block - every register has exactly one driver
+    //=========================================================================
     always @(posedge clk or posedge rst) begin
         if (rst) begin
             state          <= S_WAIT_PW;
-            pipe_state     <= P_IDLE;
             auth_cnt       <= 0;
-            rx_byte_cnt    <= 0;
             password_reg   <= 0;
             reject_pulse   <= 0;
-            ping           <= 0;  pong       <= 0;
-            buf_full_0     <= 0;  buf_full_1 <= 0;
-            rx_buf_sel     <= 0;
-            aes_start      <= 0;  aes_plaintext <= 0;
-            pmod_shift     <= 0;  echo_shift    <= 0;
-            pmod_cnt       <= 0;  echo_cnt      <= 0;
-            pmod_done_flag <= 0;  echo_done_flag<= 0;
             pmod_tx_data   <= 0;  pmod_tx_start <= 0;
             usb_tx_data    <= 0;  usb_tx_start  <= 0;
+            pmod_pending_data  <= 0; pmod_pending_valid <= 0;
+            echo_pending_data  <= 0; echo_pending_valid <= 0;
         end else begin
             // Default one-cycle strobes
             pmod_tx_start  <= 0;
             usb_tx_start   <= 0;
             reject_pulse   <= 0;
-            aes_start      <= 0;
 
             case (state)
 
@@ -137,7 +179,7 @@ module fpga1_aes_enc_top_pipelined_auth #(
                 end
             end
 
-            
+            //------------------------------------------------------------------
             S_CHECK_PW: begin
                 if (password_valid) begin
                     auth_cnt <= 0; state <= S_SYNC;
@@ -146,7 +188,7 @@ module fpga1_aes_enc_top_pipelined_auth #(
                 end
             end
 
-           
+            //------------------------------------------------------------------
             S_SYNC: begin
                 if (!pmod_tx_busy && !pmod_tx_start) begin
                     pmod_tx_data  <= auth_byte;
@@ -157,7 +199,7 @@ module fpga1_aes_enc_top_pipelined_auth #(
                 end
             end
 
-            
+            //------------------------------------------------------------------
             S_SEND_VK: begin
                 if (!pmod_tx_busy && !pmod_tx_start) begin
                     pmod_tx_data  <= auth_byte;
@@ -168,102 +210,52 @@ module fpga1_aes_enc_top_pipelined_auth #(
                 end
             end
 
-         
+            //------------------------------------------------------------------
             S_WAIT_ACK: begin
                 if (pmod_rx_valid) begin
                     if (pmod_rx_data == 8'hAA) begin
-                        // Clear ping-pong before entering stream
-                        rx_buf_sel     <= 0;  rx_byte_cnt    <= 0;
-                        buf_full_0     <= 0;  buf_full_1     <= 0;
-                        pipe_state     <= P_IDLE;
-                        pmod_done_flag <= 0;  echo_done_flag <= 0;
-                        state          <= S_STREAM;
+                        state <= S_STREAM;
                     end else begin
                         reject_pulse <= 1; auth_cnt <= 0; state <= S_WAIT_PW;
                     end
                 end
             end
 
-            
-           -
+            //------------------------------------------------------------------
+            // S_STREAM: AES-CTR XOR - no pipeline, no buffering.
+            // Each incoming plaintext byte from PC1 is XORed with the
+            // pre-computed keystream byte and forwarded to FPGA2 (Pmod)
+            // and echoed to PC1 (USB) in the same clock cycle.
+            //------------------------------------------------------------------
             S_STREAM: begin
-
-                if (usb_rx_valid) begin
-                    // Shift new byte into the active buffer (MSB first)
-                    if (rx_buf_sel == 0)
-                        ping <= {ping[119:0], usb_rx_data};
-                    else
-                        pong <= {pong[119:0], usb_rx_data};
-
-                    if (rx_byte_cnt == 4'd15) begin
-                        rx_byte_cnt <= 0;
-                       
-                        if (rx_buf_sel == 0) buf_full_0 <= 1;
-                        else                 buf_full_1 <= 1;
-
-                        // Flip to the other buffer if it is empty
-                        if (rx_buf_sel == 0 && !buf_full_1)      rx_buf_sel <= 1;
-                        else if (rx_buf_sel == 1 && !buf_full_0) rx_buf_sel <= 0;
-                        // else: both full (overflow - physically impossible at ≤720 blk/s)
-                    end else begin
-                        rx_byte_cnt <= rx_byte_cnt + 1;
-                    end
+                // Capture the cipher byte for this plaintext byte the instant
+                // it arrives. ks_advance (wired above) fires on this same
+                // condition, so the keystream always advances in lockstep
+                // with RECEPTION, never with however long transmission takes.
+                if (usb_rx_valid && ks_valid) begin
+                    pmod_pending_data  <= usb_rx_data ^ ks_byte;
+                    pmod_pending_valid <= 1'b1;
+                    echo_pending_data  <= usb_rx_data ^ ks_byte;
+                    echo_pending_valid <= 1'b1;
                 end
 
-              
-                case (pipe_state)
-
-                P_IDLE: begin
-                    pmod_done_flag <= 0;
-                    echo_done_flag <= 0;
-                    if (buf_full_0) begin
-                        aes_plaintext <= ping;
-                        aes_start     <= 1;
-                        buf_full_0    <= 0;   // claim ping - single driver here
-                        pipe_state    <= P_AES;
-                    end else if (buf_full_1) begin
-                        aes_plaintext <= pong;
-                        aes_start     <= 1;
-                        buf_full_1    <= 0;   // claim pong - single driver here
-                        pipe_state    <= P_AES;
-                    end
+                // Drain to FPGA2 as soon as the Pmod UART is free. Without
+                // this check, back-to-back bytes at matched baud rates can
+                // silently drop a tx_start pulse while the previous byte is
+                // still transmitting.
+                if (pmod_pending_valid && !pmod_tx_busy && !pmod_tx_start) begin
+                    pmod_tx_data       <= pmod_pending_data;
+                    pmod_tx_start      <= 1'b1;
+                    pmod_pending_valid <= 1'b0;
                 end
 
-                P_AES: begin
-                    if (aes_done) begin
-                        pmod_shift <= ciphertext;
-                        echo_shift <= ciphertext;
-                        pmod_cnt   <= 0;  echo_cnt   <= 0;
-                        pipe_state <= P_TX;
-                    end
+                // Drain the cipher echo to PC1 independently, same reason.
+                if (echo_pending_valid && !usb_tx_busy && !usb_tx_start) begin
+                    usb_tx_data        <= echo_pending_data;
+                    usb_tx_start       <= 1'b1;
+                    echo_pending_valid <= 1'b0;
                 end
-
-                P_TX: begin
-                    if (!pmod_done_flag) begin
-                        if (!pmod_tx_busy && !pmod_tx_start) begin
-                            pmod_tx_data  <= pmod_shift[127:120];
-                            pmod_shift    <= {pmod_shift[119:0], 8'h00};
-                            pmod_tx_start <= 1;
-                            if (pmod_cnt == 4'd15) pmod_done_flag <= 1;
-                            else                   pmod_cnt <= pmod_cnt + 1;
-                        end
-                    end
-                    if (!echo_done_flag) begin
-                        if (!usb_tx_busy && !usb_tx_start) begin
-                            usb_tx_data  <= echo_shift[127:120];
-                            echo_shift   <= {echo_shift[119:0], 8'h00};
-                            usb_tx_start <= 1;
-                            if (echo_cnt == 4'd15) echo_done_flag <= 1;
-                            else                   echo_cnt <= echo_cnt + 1;
-                        end
-                    end
-                    if (pmod_done_flag && echo_done_flag)
-                        pipe_state <= P_IDLE;
-                end
-
-                default: pipe_state <= P_IDLE;
-                endcase
-            end // S_STREAM
+            end
 
             default: state <= S_WAIT_PW;
             endcase
@@ -274,6 +266,7 @@ module fpga1_aes_enc_top_pipelined_auth #(
     // LED indicators
     //=========================================================================
     reg [21:0] rx_stretch = 0, reject_stretch = 0;
+    reg        ks_computing = 0;
 
     always @(posedge clk) begin
         if (rst)               rx_stretch <= 0;
@@ -287,8 +280,13 @@ module fpga1_aes_enc_top_pipelined_auth #(
         else if (|reject_stretch) reject_stretch <= reject_stretch - 1;
     end
 
+    always @(posedge clk) begin
+        if (rst) ks_computing <= 0;
+        else     ks_computing <= ~ks_valid;
+    end
+
     assign led[0] = |rx_stretch;
-    assign led[1] = (state == S_STREAM) ? (pipe_state == P_AES) : |reject_stretch;
+    assign led[1] = (state == S_STREAM) ? ks_computing : |reject_stretch;
     assign led[2] = pmod_tx_busy;
     assign led[3] = usb_tx_busy;
 
