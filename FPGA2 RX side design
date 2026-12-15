@@ -1,4 +1,4 @@
- 
+
 
 module fpga2_aes_dec_top_pipelined_auth #(
     parameter CLK_FREQ  = 100_000_000,
@@ -16,9 +16,14 @@ module fpga2_aes_dec_top_pipelined_auth #(
     output [2:0] led
 );
 
+    //=========================================================================
+    // Constants
+    //=========================================================================
     localparam [23:0] SYNC_SEQ = 24'hABCDEF;
 
-  
+    //=========================================================================
+    // UART instances
+    //=========================================================================
     wire [7:0] pmod_rx_data; wire pmod_rx_valid;
     uart_rx #(.CLK_FREQ(CLK_FREQ),.BAUD_RATE(BAUD_RATE)) U_PMOD_RX (
         .clk(clk),.rst(rst),.rx(pmod_rxd),
@@ -39,7 +44,9 @@ module fpga2_aes_dec_top_pipelined_auth #(
         .clk(clk),.rst(rst),.data(usb_tx_data),.start(usb_tx_start),
         .tx(UART_txd),.busy(usb_tx_busy));
 
-    
+    //=========================================================================
+    // Password / key derivation (combinational)
+    //=========================================================================
     reg  [63:0]  password_reg = 64'd0;
     wire         password_valid;
     wire [127:0] aes_key, hash_key;
@@ -48,7 +55,9 @@ module fpga2_aes_dec_top_pipelined_auth #(
         .password(password_reg),.password_valid(password_valid),
         .aes_key(aes_key),.hash_key(hash_key));
 
-   
+    //=========================================================================
+    // AES-128 DECRYPTION core (aes_dec_top from aes_dec.v)
+    //=========================================================================
     reg  [127:0] aes_ciphertext = 0;
     wire [127:0] plaintext_out;
     reg          aes_start = 0;
@@ -59,12 +68,16 @@ module fpga2_aes_dec_top_pipelined_auth #(
         .ciphertext(aes_ciphertext),.key(aes_key),
         .plaintext(plaintext_out),.done(aes_done));
 
-   
+    //=========================================================================
+    // Ping-pong registers - driven by ONE always block only
+    //=========================================================================
     reg [127:0] ping = 0, pong = 0;
     reg         buf_full_0 = 0, buf_full_1 = 0;
     reg         rx_buf_sel = 0;
 
-   
+    //=========================================================================
+    // Sync preamble detector (0xABCDEF, combinational except for state reg)
+    //=========================================================================
     reg [1:0] sync_state   = 0;
     reg       sync_ok      = 0;
     reg       sync_ok_prev = 0;
@@ -85,7 +98,9 @@ module fpga2_aes_dec_top_pipelined_auth #(
         end
     end
 
-   
+    //=========================================================================
+    // Session FSM state encoding
+    //=========================================================================
     localparam S_WAIT_PW   = 3'd0;
     localparam S_CHECK_PW  = 3'd1;
     localparam S_RECV_SYNC = 3'd2;
@@ -108,7 +123,9 @@ module fpga2_aes_dec_top_pipelined_auth #(
     reg [127:0] tx_shift = 0;
     reg [3:0]   tx_cnt   = 0;
 
-    
+    //=========================================================================
+    // SINGLE always block
+    //=========================================================================
     always @(posedge clk or posedge rst) begin
         if (rst) begin
             state          <= S_WAIT_PW;
@@ -135,7 +152,7 @@ module fpga2_aes_dec_top_pipelined_auth #(
 
             case (state)
 
-            
+            //------------------------------------------------------------------
             S_WAIT_PW: begin
                 if (usb_rx_valid) begin
                     password_reg <= {password_reg[55:0], usb_rx_data};
@@ -145,7 +162,7 @@ module fpga2_aes_dec_top_pipelined_auth #(
                 end
             end
 
-          
+            //------------------------------------------------------------------
             S_CHECK_PW: begin
                 if (password_valid) begin
                     auth_cnt <= 0; state <= S_RECV_SYNC;
@@ -154,7 +171,7 @@ module fpga2_aes_dec_top_pipelined_auth #(
                 end
             end
 
-         
+            //------------------------------------------------------------------
             S_RECV_SYNC: begin
                 // Wait for the rising edge of sync_ok (preamble detected)
                 if (sync_ok && !sync_ok_prev) begin
@@ -162,7 +179,7 @@ module fpga2_aes_dec_top_pipelined_auth #(
                 end
             end
 
-        
+            //------------------------------------------------------------------
             S_RECV_VK: begin
                 if (pmod_rx_valid) begin
                     received_vkey <= {received_vkey[119:0], pmod_rx_data};
@@ -172,7 +189,7 @@ module fpga2_aes_dec_top_pipelined_auth #(
                 end
             end
 
-        
+            //------------------------------------------------------------------
             S_VERIFY: begin
                 if (!pmod_tx_busy && !pmod_tx_start) begin
                     if (received_vkey == hash_key) begin
@@ -193,10 +210,14 @@ module fpga2_aes_dec_top_pipelined_auth #(
                 end
             end
 
-          
+            //------------------------------------------------------------------
+            // S_STREAM: RX collector (Pmod) + decryption pipeline
+            //------------------------------------------------------------------
             S_STREAM: begin
 
-                
+                //--------------------------------------------------------------
+                // RX collector - receives ciphertext bytes from FPGA1 on Pmod
+                //--------------------------------------------------------------
                 if (pmod_rx_valid) begin
                     if (rx_buf_sel == 0)
                         ping <= {ping[119:0], pmod_rx_data};
@@ -215,7 +236,9 @@ module fpga2_aes_dec_top_pipelined_auth #(
                     end
                 end
 
-               
+                //--------------------------------------------------------------
+                // Pipeline sub-FSM
+                //--------------------------------------------------------------
                 case (pipe_state)
 
                 P_IDLE: begin
@@ -259,7 +282,9 @@ module fpga2_aes_dec_top_pipelined_auth #(
         end
     end
 
-   
+    //=========================================================================
+    // LED indicators
+    //=========================================================================
     reg [21:0] rx_stretch = 0, reject_stretch = 0;
 
     always @(posedge clk) begin
